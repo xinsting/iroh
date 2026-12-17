@@ -269,6 +269,11 @@ impl RelayNetworkChangeSender {
         self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange);
     }
 
+    /// Asks the relay actor to start connecting to `url` ahead of need.
+    pub(super) fn prewarm(&self, url: RelayUrl) {
+        self.send_relay_actor(RelayActorMessage::Prewarm(url));
+    }
+
     /// Tells the relay actor that the relay map changed.
     pub(super) fn relay_config_changed(&self) {
         self.send_relay_actor(RelayActorMessage::RelayConfigChanged);

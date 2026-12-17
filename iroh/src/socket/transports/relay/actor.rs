@@ -983,6 +983,8 @@ pub(super) enum RelayActorMessage {
     CheckConnectionAfterNetworkChange,
     /// The relay map changed; tell every active relay.
     RelayConfigChanged,
+    /// Start connecting to this relay now, without making it the home relay.
+    Prewarm(RelayUrl),
 }
 
 #[derive(Debug, Clone)]
@@ -1283,6 +1285,11 @@ impl RelayActor {
             }
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
                 self.check_connection_after_network_change().await;
+            }
+            RelayActorMessage::Prewarm(url) => {
+                if self.config.relay_map.contains(&url) {
+                    self.active_relay_handle(url);
+                }
             }
             RelayActorMessage::RelayConfigChanged => {
                 let sends = self.active_relays.values().map(|handle| async move {

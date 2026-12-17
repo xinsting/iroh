@@ -4496,6 +4496,42 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that an endpoint connects to its only relay even when net reports cannot
+    /// choose a home relay (no QAD, no HTTPS probes), so peers can reach it through that
+    /// relay.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_sole_relay_is_dialed_without_net_report() -> Result {
+        let (relay_map, relay_url, _guard) = run_relay_server_with(false).await?;
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .net_report_config(crate::NetReportConfig::minimal())
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let conn = server.accept().await.expect("incoming").await.anyerr()?;
+                conn.closed().await;
+                Ok::<_, Error>(())
+            }
+        });
+        let addr = EndpointAddr::from_parts(server.id(), [TransportAddr::Relay(relay_url)]);
+        let conn = tokio::time::timeout(Duration::from_secs(10), client.connect(addr, TEST_ALPN))
+            .await
+            .std_context("connecting through the sole relay")??;
+        conn.close(0u32.into(), b"bye");
+        accept.abort();
+        Ok(())
+    }
+
     /// Verifies that [`RelayStatus::is_protocol_incompatible`] reports a home relay that
     /// does not support the endpoint's minimum relay protocol version.
     #[tokio::test]

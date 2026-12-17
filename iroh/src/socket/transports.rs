@@ -513,6 +513,13 @@ impl NetworkChangeSender {
         }
     }
 
+    /// Asks relay transports to start connecting to `url` ahead of need.
+    pub(crate) fn prewarm_relay(&self, url: RelayUrl) {
+        for relay in &self.relay {
+            relay.prewarm(url.clone());
+        }
+    }
+
     /// Tells relay transports that the relay map changed (for example a new auth token).
     pub(crate) fn relay_config_changed(&self) {
         for relay in &self.relay {

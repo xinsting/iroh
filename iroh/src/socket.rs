@@ -1514,6 +1514,7 @@ impl Actor {
 
         // ensure we are doing an initial publish of our addresses
         self.sock.publish_my_addr();
+        self.prewarm_sole_relay();
 
         while !shutdown_token.is_cancelled() {
             self.sock.metrics.socket.actor_tick_main.inc();
@@ -1774,7 +1775,23 @@ impl Actor {
     fn handle_relay_map_change(&mut self) {
         // Let relay connections pick up changed configs (e.g. refreshed auth tokens).
         self.transports_network_change.relay_config_changed();
+        self.prewarm_sole_relay();
         self.re_stun(UpdateReason::RelayMapChange);
+    }
+
+    /// Starts connecting to the only configured relay without waiting for a net report.
+    ///
+    /// The home relay is still chosen by net reports, which only prefer relays they could
+    /// reach. Dialing the sole relay in parallel with the report's probes means the
+    /// connection is usually up by the time the report makes it home, instead of being
+    /// dialed only afterwards: on slow links this saves several round trips at startup.
+    fn prewarm_sole_relay(&mut self) {
+        if self.sock.relay_map.len() != 1 {
+            return;
+        }
+        if let Some(url) = self.sock.relay_map.urls::<Vec<_>>().into_iter().next() {
+            self.transports_network_change.prewarm_relay(url);
+        }
     }
 
     fn re_stun(&mut self, why: UpdateReason) {
