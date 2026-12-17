@@ -144,8 +144,10 @@ struct ActiveRelayActor {
     // Other actor state.
     /// The relay server for this actor.
     url: RelayUrl,
-    /// Builder which can repeatedly build a relay client.
+    /// Builder which can repeatedly build a relay client, without the auth token.
     relay_client_builder: relay::client::ClientBuilder,
+    /// The shared relay map, read on every dial for the current auth token.
+    relay_map: RelayMap,
     /// Whether or not this is the home relay server.
     ///
     /// The home relay server needs to maintain it's connection to the relay server, even if
@@ -176,6 +178,12 @@ enum ActiveRelayMessage {
     CheckConnection { local_ips: Vec<IpAddr> },
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
+    /// The relay map changed, for example a new auth token was inserted.
+    ///
+    /// A relay that is backing off after a failed dial retries immediately, so a
+    /// refreshed token takes effect without waiting out the backoff. A connected relay
+    /// keeps its connection: the token is only presented when dialing.
+    RelayConfigChanged,
     #[cfg(test)]
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
     #[cfg(test)]
@@ -217,7 +225,8 @@ struct RelayConnectionOptions {
     min_protocol_version: crate::RelayProtocolVersion,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
-    auth_token: Option<String>,
+    /// The shared relay map; the relay's auth token is read from it on every dial.
+    relay_map: RelayMap,
 }
 
 /// Possible reasons for a failed relay connection.
@@ -279,6 +288,7 @@ impl ActiveRelayActor {
             metrics,
             my_relay,
         } = opts;
+        let relay_map = connection_opts.relay_map.clone();
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
         ActiveRelayActor {
             prio_inbox,
@@ -287,6 +297,7 @@ impl ActiveRelayActor {
             relay_datagrams_send,
             url,
             relay_client_builder,
+            relay_map,
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
@@ -307,7 +318,7 @@ impl ActiveRelayActor {
             min_protocol_version,
             prefer_ipv6,
             tls_config,
-            auth_token,
+            relay_map: _,
         } = opts;
 
         let mut builder = relay::client::ClientBuilder::new(
@@ -323,9 +334,6 @@ impl ActiveRelayActor {
             builder = builder.proxy_url(proxy_url);
         }
 
-        if let Some(token) = auth_token {
-            builder = builder.auth_token(token);
-        }
         builder
     }
 
@@ -401,6 +409,10 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         return false;
                     };
+                    if matches!(msg, ActiveRelayMessage::RelayConfigChanged) {
+                        debug!("Relay config changed, retrying now.");
+                        return true;
+                    }
                     self.handle_msg_while_disconnected(msg);
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
@@ -419,6 +431,7 @@ impl ActiveRelayActor {
                 self.set_home_relay(is_home);
             }
             ActiveRelayMessage::CheckConnection { .. } => {}
+            ActiveRelayMessage::RelayConfigChanged => {}
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(None).ok();
@@ -564,7 +577,16 @@ impl ActiveRelayActor {
     /// forever.
     // This is using `impl Future` to return a future without a reference to self.
     fn dial_relay(&self) -> impl Future<Output = Result<Client, DialError>> + use<> {
-        let client_builder = self.relay_client_builder.clone();
+        let mut client_builder = self.relay_client_builder.clone();
+        // Read the token at dial time so a token inserted via `Endpoint::insert_relay`
+        // is used on the next (re)connect instead of the one present at actor start.
+        if let Some(token) = self
+            .relay_map
+            .get(&self.url)
+            .and_then(|config| config.auth_token.clone())
+        {
+            client_builder = client_builder.auth_token(token);
+        }
         async move {
             match time::timeout(CONNECT_TIMEOUT, client_builder.connect()).await {
                 Ok(Ok(client)) => Ok(client),
@@ -675,6 +697,8 @@ impl ActiveRelayActor {
                                 None => break Err(e!(RunError::LocalAddrMissing)),
                             }
                         }
+                        // The token only matters when dialing; keep the live connection.
+                        ActiveRelayMessage::RelayConfigChanged => {}
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             let addr = client_stream.local_addr();
@@ -957,6 +981,8 @@ pub(super) enum RelayActorMessage {
     /// Sent after a major network change to detect broken connections faster
     /// using RTT-based timeouts instead of the default 5s ping timeout.
     CheckConnectionAfterNetworkChange,
+    /// The relay map changed; tell every active relay.
+    RelayConfigChanged,
 }
 
 #[derive(Debug, Clone)]
@@ -1258,6 +1284,16 @@ impl RelayActor {
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
                 self.check_connection_after_network_change().await;
             }
+            RelayActorMessage::RelayConfigChanged => {
+                let sends = self.active_relays.values().map(|handle| async move {
+                    handle
+                        .inbox_addr
+                        .send(ActiveRelayMessage::RelayConfigChanged)
+                        .await
+                        .ok();
+                });
+                n0_future::join_all(sends).await;
+            }
         }
     }
 
@@ -1405,11 +1441,6 @@ impl RelayActor {
     fn start_active_relay(&mut self, url: RelayUrl) -> ActiveRelayHandle {
         debug!(?url, "Adding relay connection");
 
-        let auth_token = self
-            .config
-            .relay_map
-            .get(&url)
-            .and_then(|cfg| cfg.auth_token.clone());
         let connection_opts = RelayConnectionOptions {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -1418,7 +1449,7 @@ impl RelayActor {
             min_protocol_version: self.config.min_protocol_version,
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
-            auth_token,
+            relay_map: self.config.relay_map.clone(),
         };
 
         // TODO: Replace 64 with PER_CLIENT_SEND_QUEUE_DEPTH once that's unused
@@ -1706,7 +1737,7 @@ mod tests {
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
                     .expect("infallible"),
-                auth_token: None,
+                relay_map: RelayMap::empty(),
             },
             stop_token,
             metrics,
@@ -2282,7 +2313,7 @@ mod tests {
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
                     .expect("infallible"),
-                auth_token: None,
+                relay_map: RelayMap::empty(),
             },
             stop_token: CancellationToken::new(),
             metrics: Default::default(),

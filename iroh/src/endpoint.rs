@@ -4441,6 +4441,61 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that replacing a relay's auth token with [`Endpoint::insert_relay`] after a
+    /// denial lets the endpoint connect without rebinding or waiting out the dial backoff.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_auth_token_refresh() -> Result {
+        const TOKEN: &str = "fresh-token";
+
+        /// Admits a connection only if it carries the expected auth token.
+        #[derive(Debug)]
+        struct TokenAccess;
+
+        impl iroh_relay::server::AccessControl for TokenAccess {
+            async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> Access {
+                if request.auth_token().as_deref() == Some(TOKEN) {
+                    Access::Allow
+                } else {
+                    Access::Deny { reason: None }
+                }
+            }
+        }
+
+        let (_relay_map, relay_url, _guard) =
+            run_relay_server_with_access(false, Arc::new(TokenAccess)).await?;
+        let stale_map: RelayMap = RelayConfig::new(relay_url.clone(), None)
+            .with_auth_token("stale-token")
+            .into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(stale_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+
+        // Let a few denied dials grow the backoff, so a fixed retry would be slow.
+        let mut stream = ep.home_relay_status().stream();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(status) = stream.next().await {
+                if status.iter().any(|s| s.auth_denied_reason().is_some()) {
+                    return;
+                }
+            }
+            panic!("home relay stream ended");
+        })
+        .await
+        .std_context("waiting for the stale token to be denied")?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let fresh = RelayConfig::new(relay_url.clone(), None).with_auth_token(TOKEN);
+        ep.insert_relay(relay_url, Arc::new(fresh)).await;
+        tokio::time::timeout(Duration::from_secs(2), ep.online())
+            .await
+            .std_context("waiting for the refreshed token to be used")?;
+
+        Ok(())
+    }
+
     /// Verifies that [`RelayStatus::is_protocol_incompatible`] reports a home relay that
     /// does not support the endpoint's minimum relay protocol version.
     #[tokio::test]

@@ -513,6 +513,13 @@ impl NetworkChangeSender {
         }
     }
 
+    /// Tells relay transports that the relay map changed (for example a new auth token).
+    pub(crate) fn relay_config_changed(&self) {
+        for relay in &self.relay {
+            relay.relay_config_changed();
+        }
+    }
+
     /// Rebinds underlying connections, if necessary.
     pub(crate) fn rebind(&self) -> std::io::Result<()> {
         let mut res = Ok(());

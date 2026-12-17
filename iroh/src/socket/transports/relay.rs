@@ -269,6 +269,11 @@ impl RelayNetworkChangeSender {
         self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange);
     }
 
+    /// Tells the relay actor that the relay map changed.
+    pub(super) fn relay_config_changed(&self) {
+        self.send_relay_actor(RelayActorMessage::RelayConfigChanged);
+    }
+
     pub(super) fn rebind(&self) -> io::Result<()> {
         self.send_relay_actor(RelayActorMessage::MaybeCloseRelaysOnRebind);
 

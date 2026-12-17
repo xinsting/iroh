@@ -1772,6 +1772,8 @@ impl Actor {
     }
 
     fn handle_relay_map_change(&mut self) {
+        // Let relay connections pick up changed configs (e.g. refreshed auth tokens).
+        self.transports_network_change.relay_config_changed();
         self.re_stun(UpdateReason::RelayMapChange);
     }
 
