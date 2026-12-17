@@ -199,6 +199,9 @@ pub(crate) struct Options {
 
     /// Explicitly configured external addresses to advertise.
     pub(crate) configured_addrs: BTreeSet<SocketAddr>,
+
+    /// Optional filter on which own direct addresses may be advertised.
+    pub(crate) direct_addr_filter: Option<crate::endpoint::DirectAddrFilter>,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -376,6 +379,8 @@ pub(crate) struct Socket {
     address_lookup_user_data: RwLock<Option<UserData>>,
     /// Explicitly configured external addresses to advertise.
     configured_addrs: RwLock<BTreeSet<SocketAddr>>,
+    /// Optional filter on which own direct addresses may be advertised.
+    direct_addr_filter: Option<crate::endpoint::DirectAddrFilter>,
 
     pub(crate) tls_config: rustls::ClientConfig,
     /// The proxy for HTTP(S) traffic, if any.
@@ -893,6 +898,7 @@ impl EndpointInner {
             net_report_config,
             static_config,
             configured_addrs,
+            direct_addr_filter,
         } = opts;
 
         let address_lookup =
@@ -998,6 +1004,7 @@ impl EndpointInner {
             relay_map: relay_map.clone(),
             address_lookup_user_data: RwLock::new(address_lookup_user_data),
             configured_addrs: RwLock::new(configured_addrs),
+            direct_addr_filter,
             direct_addrs,
             net_report: Watchable::new((None, UpdateReason::None)),
             #[cfg(not(wasm_browser))]
@@ -1908,6 +1915,12 @@ impl Actor {
                 if is_deprecated {
                     return None;
                 }
+                // Drop addresses the application does not allow peers to reach.
+                if let Some(filter) = &self.sock.direct_addr_filter
+                    && !filter.allows(&addr)
+                {
+                    return None;
+                }
                 Some(DirectAddr { addr, typ })
             })
             .collect();
@@ -2213,6 +2226,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            direct_addr_filter: None,
         }
     }
 
@@ -2630,6 +2644,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            direct_addr_filter: None,
         };
         let sock = EndpointInner::bind(opts).await?;
         Ok(sock)

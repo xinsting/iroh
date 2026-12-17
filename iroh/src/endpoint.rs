@@ -151,6 +151,32 @@ pub struct Builder {
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     configured_addrs: BTreeSet<SocketAddr>,
+    direct_addr_filter: Option<DirectAddrFilter>,
+}
+
+/// Decides which of this endpoint's own direct addresses may be advertised to peers.
+///
+/// Returning `false` drops the address from the set used for NAT traversal and for
+/// address lookup publishing, so peers never try to reach this endpoint on it.
+#[derive(Clone)]
+pub struct DirectAddrFilter(Arc<dyn Fn(&SocketAddr) -> bool + Send + Sync>);
+
+impl DirectAddrFilter {
+    /// Creates a filter from a predicate; `true` keeps the address.
+    pub fn new(predicate: impl Fn(&SocketAddr) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(predicate))
+    }
+
+    /// Returns whether `addr` may be advertised to peers.
+    pub fn allows(&self, addr: &SocketAddr) -> bool {
+        (self.0)(addr)
+    }
+}
+
+impl std::fmt::Debug for DirectAddrFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectAddrFilter(..)")
+    }
 }
 
 impl From<RelayMode> for Option<TransportConfig> {
@@ -220,6 +246,7 @@ impl Builder {
             net_report_config: Default::default(),
             crypto_provider: None,
             configured_addrs: Default::default(),
+            direct_addr_filter: None,
         }
     }
 
@@ -287,6 +314,7 @@ impl Builder {
             net_report_config: self.net_report_config,
             static_config,
             configured_addrs: self.configured_addrs,
+            direct_addr_filter: self.direct_addr_filter,
         };
 
         let inner = socket::EndpointInner::bind(sock_opts)
@@ -689,6 +717,16 @@ impl Builder {
     /// adding addresses at runtime.
     pub fn external_addr(mut self, addr: SocketAddr) -> Self {
         self.configured_addrs.insert(addr);
+        self
+    }
+
+    /// Restricts which of this endpoint's own direct addresses are advertised to peers.
+    ///
+    /// The filter is applied to every candidate (local interface, QAD-discovered and
+    /// configured addresses) before it is stored, so it bounds NAT traversal as well as
+    /// address lookup publishing. Relay paths are not affected.
+    pub fn direct_addr_filter(mut self, filter: DirectAddrFilter) -> Self {
+        self.direct_addr_filter = Some(filter);
         self
     }
 
@@ -2191,6 +2229,51 @@ mod tests {
     };
 
     const TEST_ALPN: &[u8] = b"n0/iroh/test";
+
+    /// Waits until the endpoint has stored at least one direct address, or gives up.
+    async fn settled_ip_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
+        let mut watcher = ep.watch_addr();
+        let _ = time::timeout(Duration::from_secs(5), async {
+            loop {
+                if watcher.get().ip_addrs().next().is_some() {
+                    break;
+                }
+                if watcher.updated().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        ep.addr().ip_addrs().copied().collect()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn direct_addr_filter_drops_rejected_addrs() -> Result {
+        // Baseline: without a filter the endpoint advertises IPv4 interface addresses.
+        let open = Endpoint::builder(presets::Minimal).bind().await?;
+        let open_addrs = settled_ip_addrs(&open).await;
+        assert!(open_addrs.iter().any(|a| a.is_ipv4()), "{open_addrs:?}");
+
+        // A filter that rejects IPv4 must remove every IPv4 address from the advertised set.
+        let filtered = Endpoint::builder(presets::Minimal)
+            .direct_addr_filter(super::DirectAddrFilter::new(|addr: &SocketAddr| {
+                !addr.is_ipv4()
+            }))
+            .bind()
+            .await?;
+        // Give the filtered endpoint the same time to gather candidates.
+        let _ = settled_ip_addrs(&filtered).await;
+        let filtered_addrs: Vec<_> = filtered.addr().ip_addrs().copied().collect();
+        assert!(
+            filtered_addrs.iter().all(|a| !a.is_ipv4()),
+            "{filtered_addrs:?}"
+        );
+
+        open.close().await;
+        filtered.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     #[traced_test]
