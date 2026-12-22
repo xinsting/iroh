@@ -1020,8 +1020,20 @@ impl EndpointInner {
             span: span.clone(),
         });
 
-        let mut endpoint_config =
-            noq::EndpointConfig::new(Arc::new(Blake3HmacKey::new(&mut rand::rng())));
+        // The stateless reset key and the connection ID check key are derived from the
+        // endpoint's secret key instead of being random per process. A restarted endpoint with
+        // the same identity then still recognises the connection IDs its previous process
+        // handed out and answers packets for those connections with a valid stateless reset
+        // (RFC 9000 section 10.3), so peers learn at once that the old connection is gone
+        // instead of waiting for their idle timeout. Both keys use their own derivation context,
+        // which keeps them independent of the signing key.
+        let mut endpoint_config = noq::EndpointConfig::new(Arc::new(
+            Blake3HmacKey::derive_from_secret(&secret_key.to_bytes()),
+        ));
+        let cid_key = connection_id_key(&secret_key.to_bytes());
+        endpoint_config.cid_generator(Arc::new(move || {
+            Box::new(noq_proto::HashedConnectionIdGenerator::from_key(cid_key))
+        }));
         // Setting this to false means that noq will ignore packets that have the QUIC fixed bit
         // set to 0. The fixed bit is the 3rd bit of the first byte of a packet.
         // For performance reasons and to not rewrite buffers we pass non-QUIC UDP packets straight
@@ -2173,6 +2185,16 @@ impl Display for DirectAddrType {
             DirectAddrType::Config => write!(f, "config"),
         }
     }
+}
+
+/// The key that makes the connection IDs of an endpoint recognisable, stable across restarts.
+///
+/// Connection IDs embed a keyed hash so that packets with made-up IDs can be dropped. With a
+/// key that is random per process, a restarted endpoint drops every packet of its previous
+/// process's connections as invalid and never gets to send them a stateless reset.
+fn connection_id_key(secret_key: &[u8; 32]) -> u64 {
+    let derived = blake3::derive_key("iroh 2026-12-22 noq connection id key", secret_key);
+    u64::from_le_bytes(derived[..8].try_into().expect("8 bytes"))
 }
 
 #[cfg(all(test, with_crypto_provider))]

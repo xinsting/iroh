@@ -96,10 +96,16 @@ impl crypto::HandshakeTokenKey for RustlsTokenKey {
 pub(crate) struct Blake3HmacKey([u8; 32]);
 
 impl Blake3HmacKey {
-    pub(crate) fn new(rng: &mut impl rand::CryptoRng) -> Self {
-        let mut key = [0u8; 32];
-        rng.fill_bytes(&mut key);
-        Self(key)
+    /// A key that stays the same for an endpoint identity across restarts.
+    ///
+    /// Used for stateless resets: the tokens a restarted endpoint computes must match the
+    /// ones its previous process handed out. The secret key is only used as input to a
+    /// keyed derivation with its own context, so the result reveals nothing about it.
+    pub(crate) fn derive_from_secret(secret_key: &[u8; 32]) -> Self {
+        Self(blake3::derive_key(
+            "iroh 2026-12-22 noq stateless reset key",
+            secret_key,
+        ))
     }
 }
 
@@ -121,5 +127,34 @@ impl crypto::HmacKey for Blake3HmacKey {
         } else {
             Err(crypto::CryptoError)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use noq_proto::crypto::HmacKey;
+
+    use super::Blake3HmacKey;
+
+    #[test]
+    fn reset_key_is_stable_per_identity() {
+        let data = b"connection id";
+        let mut first = [0u8; 32];
+        let mut again = [0u8; 32];
+        let mut other = [0u8; 32];
+        Blake3HmacKey::derive_from_secret(&[7; 32]).sign(data, &mut first);
+        Blake3HmacKey::derive_from_secret(&[7; 32]).sign(data, &mut again);
+        Blake3HmacKey::derive_from_secret(&[8; 32]).sign(data, &mut other);
+        // A restarted endpoint with the same secret computes the same reset tokens.
+        assert_eq!(first, again);
+        assert!(
+            Blake3HmacKey::derive_from_secret(&[7; 32])
+                .verify(data, &first)
+                .is_ok()
+        );
+        // Another identity cannot produce them.
+        assert_ne!(first, other);
+        // The derived key is not the secret key itself.
+        assert_ne!(Blake3HmacKey::derive_from_secret(&[7; 32]).0, [7; 32]);
     }
 }
