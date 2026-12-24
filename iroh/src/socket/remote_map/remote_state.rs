@@ -416,6 +416,7 @@ impl RemoteStateActor {
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
                 paths: Default::default(),
+                remote_status: Default::default(),
                 has_been_direct: false,
             })
             .into_mut();
@@ -632,8 +633,18 @@ impl RemoteStateActor {
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
             }
-            NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
-                // Nothing to do for these events.
+            NoqPathEvent::RemoteStatus { id, status, .. } => {
+                // The event may outlive its path; do not remember a status for a path id
+                // which will never be used again.
+                if conn.path(id).is_some()
+                    && conn_state.remote_status.insert(id, status) != Some(status)
+                {
+                    // A selector may follow the peer's choice.
+                    self.select_path();
+                }
+            }
+            NoqPathEvent::ObservedAddr { .. } => {
+                // Nothing to do for this event.
             }
             _ => {
                 // We expect to keep noq and iroh in sync in all test setups, but in production it's totally possible
@@ -1275,6 +1286,8 @@ struct ConnectionState {
     /// event. The noq established event is only emitted once at least one datagram is
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::FourTuple>,
+    /// The status the peer last set for each path; absent while it has not set any.
+    remote_status: FxHashMap<PathId, PathStatus>,
     /// Whether this connection has ever had a direct path.
     ///
     /// Used for recording metrics.
@@ -1314,6 +1327,7 @@ impl ConnectionState {
         path_id: &PathId,
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
+        self.remote_status.remove(path_id);
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
@@ -1381,7 +1395,8 @@ impl<'a> PathSelectionContext<'a> {
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
                         state.paths.iter().map(move |(path_id, addr)| {
-                            PathSelectionData::live(addr, *path_id, conn.clone())
+                            let remote_status = state.remote_status.get(path_id).copied();
+                            PathSelectionData::live(addr, *path_id, conn.clone(), remote_status)
                         })
                     }),
             ),
@@ -1400,6 +1415,7 @@ impl<'a> PathSelectionContext<'a> {
 #[derive(derive_more::Debug, Clone)]
 pub struct PathSelectionData<'a> {
     network_path: &'a transports::FourTuple,
+    remote_status: Option<PathStatus>,
     #[debug(skip)]
     source: StatsSource,
 }
@@ -1422,9 +1438,11 @@ impl<'a> PathSelectionData<'a> {
         network_path: &'a transports::FourTuple,
         path_id: PathId,
         conn: noq::Connection,
+        remote_status: Option<PathStatus>,
     ) -> Self {
         Self {
             network_path,
+            remote_status,
             source: StatsSource::Live { path_id, conn },
         }
     }
@@ -1440,6 +1458,7 @@ impl<'a> PathSelectionData<'a> {
     ) -> Self {
         Self {
             network_path,
+            remote_status: None,
             source: StatsSource::Test(stats.map(Box::new)),
         }
     }
@@ -1447,6 +1466,15 @@ impl<'a> PathSelectionData<'a> {
     /// The network path of the candidate path.
     pub fn network_path(&self) -> &transports::FourTuple {
         self.network_path
+    }
+
+    /// The status the peer last set for this path, or `None` if it has not set any.
+    ///
+    /// A peer marks the path it selected as [`PathStatus::Available`] and the others as
+    /// [`PathStatus::Backup`]. The selection runs again whenever this changes, so a selector
+    /// can follow the peer's choice.
+    pub fn remote_status(&self) -> Option<PathStatus> {
+        self.remote_status
     }
 
     /// Returns path statistics if available.

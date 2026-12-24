@@ -38,6 +38,8 @@ pub mod transports {
     //!
     //! </div>
 
+    pub use noq::PathStatus;
+
     pub use super::socket::{
         remote_map::{PathSelection, PathSelectionContext, PathSelectionData, PathSelector},
         transports::{
@@ -2354,6 +2356,87 @@ mod tests {
             })
             .await;
         }
+        Ok(())
+    }
+
+    /// Prefers whichever path the peer marked as available, and the relay without word from it.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[derive(Debug)]
+    struct FollowPeer;
+
+    #[cfg(feature = "unstable-custom-transports")]
+    impl super::transports::PathSelector for FollowPeer {
+        fn select(
+            &self,
+            ctx: &super::transports::PathSelectionContext<'_>,
+        ) -> super::transports::PathSelection {
+            let mut selection = super::transports::PathSelection::none();
+            let best = ctx.paths().min_by_key(|path| {
+                let rank = match path.remote_status() {
+                    Some(noq::PathStatus::Available) => 0,
+                    None => 1,
+                    Some(noq::PathStatus::Backup) => 2,
+                };
+                (rank, !path.network_path().is_relay())
+            });
+            if let Some(best) = best {
+                selection.set(&best);
+            }
+            selection
+        }
+    }
+
+    /// Connects `client` to `server` through the relay only and returns both ends.
+    #[cfg(feature = "unstable-custom-transports")]
+    async fn connect_via_relay(
+        client: &Endpoint,
+        server: &Endpoint,
+        relay_url: RelayUrl,
+    ) -> Result<(Connection, Connection)> {
+        server.online().await;
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await.unwrap().await }
+        });
+        let addr = EndpointAddr::new(server.id()).with_relay_url(relay_url);
+        let client_conn = client.connect(addr, TEST_ALPN).await?;
+        Ok((client_conn, accept.await.anyerr()?.anyerr()?))
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn a_peer_status_change_reselects_the_path() -> Result {
+        let (relay_map, relay_url, _relay) = run_relay_server().await?;
+        // One address each: no second direct path whose closing would reselect as well.
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .anyerr()
+        };
+        let server = builder()?
+            .path_selector(Arc::new(FollowPeer))
+            .bind()
+            .await?;
+        // The default selector moves to the direct path once that is open, and says so.
+        let client = builder()?.bind().await?;
+        let (_client_conn, server_conn) = connect_via_relay(&client, &server, relay_url).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !server_conn
+                .paths()
+                .iter()
+                .any(|p| p.is_ip() && p.is_selected())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        tokio::join!(client.close(), server.close());
         Ok(())
     }
 
