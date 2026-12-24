@@ -378,6 +378,7 @@ impl RemoteStateActor {
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
+            RemoteStateMessage::ReselectPath => self.select_path(),
         }
     }
 
@@ -1234,6 +1235,8 @@ pub(crate) enum RemoteStateMessage {
     RemoteInfo(oneshot::Sender<RemoteInfo>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
+    /// The path selector may decide differently now.
+    ReselectPath,
 }
 
 /// Information about a holepunch attempt.

@@ -308,6 +308,14 @@ impl RemoteMap {
         }
     }
 
+    pub(super) fn reselect_paths(&mut self) {
+        let read = self.senders.read_only();
+        let guard = read.guard();
+        for sender in read.values(&guard) {
+            sender.try_send(RemoteStateMessage::ReselectPath).ok();
+        }
+    }
+
     pub(super) async fn resolve_remote(
         &mut self,
         addr: EndpointAddr,

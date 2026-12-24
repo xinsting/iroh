@@ -1313,6 +1313,14 @@ impl EndpointInner {
         removed
     }
 
+    /// Filters our direct addresses and selects the paths of all connections again.
+    pub(crate) async fn reevaluate_paths(&self) {
+        self.actor_sender
+            .send(ActorMessage::ReevaluatePaths)
+            .await
+            .ok();
+    }
+
     /// Call to notify the system of potential network changes.
     pub(crate) async fn network_change(&self) {
         self.actor_sender
@@ -1420,6 +1428,8 @@ enum ActorMessage {
     ),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
+    /// Like `DirectAddrRefresh`, and also select paths again.
+    ReevaluatePaths,
     #[cfg(all(test, with_crypto_provider))]
     ForceNetworkChange(bool),
 }
@@ -1789,6 +1799,14 @@ impl Actor {
         self.remote_map.on_network_change(is_major);
     }
 
+    fn refresh_direct_addrs(&mut self) {
+        #[cfg(not(wasm_browser))]
+        {
+            let (report, _reason) = self.sock.net_report.get();
+            self.update_direct_addresses(report.as_ref());
+        }
+    }
+
     fn handle_relay_map_change(&mut self) {
         // Let relay connections pick up changed configs (e.g. refreshed auth tokens).
         self.transports_network_change.relay_config_changed();
@@ -1854,12 +1872,10 @@ impl Actor {
             ActorMessage::AddConnection(remote, conn, tx) => {
                 self.remote_map.add_connection(remote, conn, tx).await;
             }
-            ActorMessage::DirectAddrRefresh => {
-                #[cfg(not(wasm_browser))]
-                {
-                    let (report, _reason) = self.sock.net_report.get();
-                    self.update_direct_addresses(report.as_ref());
-                }
+            ActorMessage::DirectAddrRefresh => self.refresh_direct_addrs(),
+            ActorMessage::ReevaluatePaths => {
+                self.refresh_direct_addrs();
+                self.remote_map.reselect_paths();
             }
             #[cfg(all(test, with_crypto_provider))]
             ActorMessage::ForceNetworkChange(is_major) => {

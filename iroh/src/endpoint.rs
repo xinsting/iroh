@@ -1157,6 +1157,17 @@ impl Endpoint {
         self.inner.remove_external_addr(addr).await
     }
 
+    /// Applies changed decisions of the address filters and the path selector.
+    ///
+    /// Filters and selectors may change their answers at any time, but are otherwise only
+    /// asked when an address or a path changes. This filters this endpoint's own addresses
+    /// again and runs the path selection of every connection again.
+    pub async fn reevaluate_paths(&self) {
+        if !self.is_closed() {
+            self.inner.reevaluate_paths().await;
+        }
+    }
+
     // # Methods for establishing connectivity.
 
     /// Connects to a remote [`Endpoint`].
@@ -2480,6 +2491,65 @@ mod tests {
         assert_eq!(paths.iter().filter(|p| p.is_ip()).count(), 1, "{paths:?}");
         assert!(paths.iter().any(|p| p.is_relay() && p.is_selected()));
         drop(paths);
+        tokio::join!(client.close(), server.close());
+        Ok(())
+    }
+
+    /// Prefers the relay while its flag is set, else a direct path.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[derive(Debug)]
+    struct Switchable(Arc<AtomicBool>);
+
+    #[cfg(feature = "unstable-custom-transports")]
+    impl super::transports::PathSelector for Switchable {
+        fn select(
+            &self,
+            ctx: &super::transports::PathSelectionContext<'_>,
+        ) -> super::transports::PathSelection {
+            let mut selection = super::transports::PathSelection::none();
+            let relay = self.0.load(Ordering::Relaxed);
+            let best = ctx
+                .paths()
+                .min_by_key(|p| p.network_path().is_relay() != relay);
+            if let Some(best) = best {
+                selection.set(&best);
+            }
+            selection
+        }
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn reevaluate_paths_applies_a_changed_selector_and_filter() -> Result {
+        let (relay_map, relay_url, _relay) = run_relay_server().await?;
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+        };
+        let use_relay = Arc::new(AtomicBool::new(true));
+        let advertise = Arc::new(AtomicBool::new(true));
+        let server = builder().bind().await?;
+        let client = builder()
+            .path_selector(Arc::new(Switchable(use_relay.clone())))
+            .direct_addr_filter(super::DirectAddrFilter::new({
+                let advertise = advertise.clone();
+                move |_: &SocketAddr| advertise.load(Ordering::Relaxed)
+            }))
+            .bind()
+            .await?;
+        let (conn, _server_conn) = connect_via_relay(&client, &server, relay_url).await?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let on_relay = || conn.paths().iter().any(|p| p.is_relay() && p.is_selected());
+        assert!(on_relay());
+        use_relay.store(false, Ordering::Relaxed);
+        advertise.store(false, Ordering::Relaxed);
+        client.reevaluate_paths().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!on_relay());
+        assert_eq!(client.addr().ip_addrs().count(), 0);
         tokio::join!(client.close(), server.close());
         Ok(())
     }
