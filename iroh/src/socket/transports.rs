@@ -18,7 +18,7 @@ use tracing::{debug, error, instrument, trace, warn};
 
 use super::{Socket, mapped_addrs::MultipathMappedAddr};
 use crate::{
-    endpoint::RelayStatus,
+    endpoint::{DirectAddrFilter, RelayStatus},
     metrics::EndpointMetrics,
     net_report::Report,
     socket::mapped_addrs::{AddrMap, CustomMappedAddr},
@@ -57,6 +57,8 @@ pub(crate) struct Transports {
     /// Cache for per-packet recv info, to speed up access
     recv_infos: [RecvInfo; noq_udp::BATCH_SIZE],
     consecutive_total_recv_failures: usize,
+    /// Remote IP addresses datagrams may be exchanged with; `None` allows all.
+    remote_addr_filter: Option<DirectAddrFilter>,
 }
 
 /// Combined watcher type for all ip transports
@@ -189,6 +191,7 @@ impl Transports {
         configs: &[TransportConfig],
         relay_actor_config: RelayActorConfig,
         metrics: &EndpointMetrics,
+        remote_addr_filter: Option<DirectAddrFilter>,
         shutdown_token: CancellationToken,
     ) -> io::Result<Self> {
         #[cfg(not(wasm_browser))]
@@ -248,6 +251,7 @@ impl Transports {
             poll_recv_counter: Default::default(),
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
+            remote_addr_filter,
         })
     }
 
@@ -268,8 +272,23 @@ impl Transports {
             Poll::Pending => Poll::Pending,
             Poll::Ready(0) => Poll::Ready(Ok(0)),
             Poll::Ready(n) => {
+                self.drop_rejected(&mut metas[..n]);
                 sock.process_datagrams(&mut bufs[..n], &mut metas[..n], &self.recv_infos[..n]);
                 Poll::Ready(Ok(n))
+            }
+        }
+    }
+
+    /// Empties received datagrams whose sender is rejected, so that QUIC never sees them.
+    fn drop_rejected(&self, metas: &mut [noq_udp::RecvMeta]) {
+        let Some(filter) = &self.remote_addr_filter else {
+            return;
+        };
+        for (meta, info) in metas.iter_mut().zip(&self.recv_infos) {
+            if let Addr::Ip(remote) = info.remote()
+                && !filter.allows(remote)
+            {
+                meta.len = 0;
             }
         }
     }
@@ -464,6 +483,7 @@ impl Transports {
             relay,
             custom,
             custom_max_transmit_segments,
+            remote_addr_filter: self.remote_addr_filter.clone(),
         }
     }
 
@@ -960,6 +980,7 @@ pub(crate) struct TransportsSender {
     relay: Vec<RelaySender>,
     custom: Vec<Arc<dyn CustomSender>>,
     custom_max_transmit_segments: Option<NonZeroUsize>,
+    remote_addr_filter: Option<DirectAddrFilter>,
 }
 
 impl TransportsSender {
@@ -983,6 +1004,14 @@ impl TransportsSender {
         network_path: &FourTuple,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
+        if let (FourTuple::Ip { remote, .. }, Some(filter)) =
+            (network_path, &self.remote_addr_filter)
+            && !filter.allows(remote)
+        {
+            // Not an error: to QUIC this path is simply one that loses every datagram.
+            trace!(%remote, "dropping datagram to a rejected address");
+            return Poll::Ready(Ok(()));
+        }
         match network_path {
             #[cfg(wasm_browser)]
             FourTuple::Ip { .. } => {
@@ -1347,6 +1376,7 @@ mod tests {
                 relay: vec![sender],
                 custom: Vec::new(),
                 custom_max_transmit_segments: None,
+                remote_addr_filter: None,
             };
             (
                 sender,
@@ -1413,6 +1443,7 @@ mod tests {
             poll_recv_counter: 0,
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
+            remote_addr_filter: None,
         };
         let mut sender = transports.create_sender();
         // Without GSO the limit is already 1, so there is nothing to go stale.
@@ -1507,6 +1538,7 @@ mod tests {
             poll_recv_counter: 0,
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
+            remote_addr_filter: None,
         }
     }
 

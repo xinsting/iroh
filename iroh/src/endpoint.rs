@@ -152,22 +152,24 @@ pub struct Builder {
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     configured_addrs: BTreeSet<SocketAddr>,
     direct_addr_filter: Option<DirectAddrFilter>,
+    remote_addr_filter: Option<DirectAddrFilter>,
 }
 
-/// Decides which of this endpoint's own direct addresses may be advertised to peers.
+/// Decides which direct (IP) addresses an endpoint may use.
 ///
-/// Returning `false` drops the address from the set used for NAT traversal and for
-/// address lookup publishing, so peers never try to reach this endpoint on it.
+/// Used for two separate decisions: which of its own addresses an endpoint advertises
+/// ([`Builder::direct_addr_filter`]) and which remote addresses it exchanges datagrams with
+/// ([`Builder::remote_addr_filter`]).
 #[derive(Clone)]
 pub struct DirectAddrFilter(Arc<dyn Fn(&SocketAddr) -> bool + Send + Sync>);
 
 impl DirectAddrFilter {
-    /// Creates a filter from a predicate; `true` keeps the address.
+    /// Creates a filter from a predicate; `true` allows the address.
     pub fn new(predicate: impl Fn(&SocketAddr) -> bool + Send + Sync + 'static) -> Self {
         Self(Arc::new(predicate))
     }
 
-    /// Returns whether `addr` may be advertised to peers.
+    /// Returns whether `addr` may be used.
     pub fn allows(&self, addr: &SocketAddr) -> bool {
         (self.0)(addr)
     }
@@ -247,6 +249,7 @@ impl Builder {
             crypto_provider: None,
             configured_addrs: Default::default(),
             direct_addr_filter: None,
+            remote_addr_filter: None,
         }
     }
 
@@ -315,6 +318,7 @@ impl Builder {
             static_config,
             configured_addrs: self.configured_addrs,
             direct_addr_filter: self.direct_addr_filter,
+            remote_addr_filter: self.remote_addr_filter,
         };
 
         let inner = socket::EndpointInner::bind(sock_opts)
@@ -727,6 +731,20 @@ impl Builder {
     /// address lookup publishing. Relay paths are not affected.
     pub fn direct_addr_filter(mut self, filter: DirectAddrFilter) -> Self {
         self.direct_addr_filter = Some(filter);
+        self
+    }
+
+    /// Restricts which remote IP addresses this endpoint exchanges datagrams with.
+    ///
+    /// Datagrams to a rejected address are dropped before they reach a socket, and datagrams
+    /// from one are dropped before QUIC sees them. This holds whatever addresses a peer
+    /// advertises, so it also bounds NAT traversal probes. The predicate runs for every
+    /// datagram batch: keep it cheap and non-blocking. It may change its answer at any time.
+    ///
+    /// Address discovery uses the same sockets, so a relay whose address is rejected cannot
+    /// report this endpoint's public address. Relay paths are not affected.
+    pub fn remote_addr_filter(mut self, filter: DirectAddrFilter) -> Self {
+        self.remote_addr_filter = Some(filter);
         self
     }
 
@@ -2196,7 +2214,10 @@ mod tests {
         io,
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
         str::FromStr,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, Instant},
     };
 
@@ -2272,6 +2293,67 @@ mod tests {
 
         open.close().await;
         filtered.close().await;
+        Ok(())
+    }
+
+    /// Binds an endpoint on IPv4 loopback which only talks to remotes `allowed` accepts.
+    async fn bind_filtered(allowed: Arc<AtomicBool>) -> Result<Endpoint> {
+        Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .remote_addr_filter(super::DirectAddrFilter::new(move |_: &SocketAddr| {
+                allowed.load(Ordering::Relaxed)
+            }))
+            .bind()
+            .await
+            .anyerr()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn remote_addr_filter_blocks_send_and_receive() -> Result {
+        // Either side alone must be able to refuse: the client by not sending, the server by
+        // not listening. The last round proves the setup works once both allow it.
+        for (client_allows, server_allows) in [(false, true), (true, false), (true, true)] {
+            let server_filter = Arc::new(AtomicBool::new(server_allows));
+            let server = bind_filtered(server_filter.clone()).await?;
+            let client = bind_filtered(Arc::new(AtomicBool::new(client_allows))).await?;
+            let addr = EndpointAddr::from_parts(
+                server.id(),
+                server.bound_sockets().into_iter().map(TransportAddr::Ip),
+            );
+            let accept = tokio::spawn({
+                let server = server.clone();
+                async move { server.accept().await?.await.ok() }
+            });
+            let connected =
+                tokio::time::timeout(Duration::from_millis(1500), client.connect(addr, TEST_ALPN))
+                    .await;
+            if client_allows && server_allows {
+                let conn = connected.anyerr()?.anyerr()?;
+                let accepted = accept.await.anyerr()?;
+                assert!(accepted.is_some());
+                // A filter that changes its mind also cuts an established path.
+                server_filter.store(false, Ordering::Relaxed);
+                conn.send_datagram(b"late".to_vec().into()).anyerr()?;
+                let late = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    accepted.unwrap().read_datagram(),
+                )
+                .await;
+                assert!(late.is_err(), "a rejected datagram reached the application");
+            } else {
+                assert!(connected.is_err(), "{client_allows} {server_allows}");
+                assert!(!accept.is_finished());
+                accept.abort();
+            }
+            // Closing waits for the peer, which the filter may have cut off.
+            let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                tokio::join!(client.close(), server.close())
+            })
+            .await;
+        }
         Ok(())
     }
 

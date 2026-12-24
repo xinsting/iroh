@@ -202,6 +202,9 @@ pub(crate) struct Options {
 
     /// Optional filter on which own direct addresses may be advertised.
     pub(crate) direct_addr_filter: Option<crate::endpoint::DirectAddrFilter>,
+
+    /// Optional filter on which remote IP addresses datagrams are exchanged with.
+    pub(crate) remote_addr_filter: Option<crate::endpoint::DirectAddrFilter>,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -899,6 +902,7 @@ impl EndpointInner {
             static_config,
             configured_addrs,
             direct_addr_filter,
+            remote_addr_filter,
         } = opts;
 
         let address_lookup =
@@ -949,6 +953,7 @@ impl EndpointInner {
             &transport_configs,
             relay_actor_config,
             &metrics,
+            remote_addr_filter,
             shutdown_token.child_token(),
         )
         .map_err(|err| e!(BindError::Sockets, err))?;
@@ -2268,6 +2273,7 @@ mod tests {
             static_config,
             configured_addrs: Default::default(),
             direct_addr_filter: None,
+            remote_addr_filter: None,
         }
     }
 
@@ -2686,6 +2692,7 @@ mod tests {
             static_config,
             configured_addrs: Default::default(),
             direct_addr_filter: None,
+            remote_addr_filter: None,
         };
         let sock = EndpointInner::bind(opts).await?;
         Ok(sock)
