@@ -18,7 +18,7 @@ use n0_future::{
 use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -417,6 +417,7 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 remote_status: Default::default(),
+                closing: Default::default(),
                 has_been_direct: false,
             })
             .into_mut();
@@ -701,7 +702,7 @@ impl RemoteStateActor {
             return;
         };
 
-        for (conn_id, conn_state) in self.connections.iter() {
+        for (conn_id, conn_state) in self.connections.iter_mut() {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
@@ -710,6 +711,7 @@ impl RemoteStateActor {
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
 
+            let kept_ip_path = conn_state.ip_path_to_keep(&conn, &selected);
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
                 let Some(path) = conn.path(*path_id) else {
                     continue;
@@ -722,8 +724,7 @@ impl RemoteStateActor {
                 // and racing to abandon the last one.
                 if conn.side().is_client()
                     && path_fourtuple.is_ip()
-                    && path_fourtuple != &selected
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
+                    && kept_ip_path.is_some_and(|kept| kept != *path_id)
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
                     match path.close() {
@@ -736,7 +737,9 @@ impl RemoteStateActor {
                         Err(noq_proto::ClosePathError::ClosedPath) => {
                             // We already closed this.
                         }
-                        Ok(()) => {}
+                        Ok(()) => {
+                            conn_state.closing.insert(*path_id);
+                        }
                     }
                     continue;
                 }
@@ -1288,6 +1291,8 @@ struct ConnectionState {
     paths: FxHashMap<PathId, transports::FourTuple>,
     /// The status the peer last set for each path; absent while it has not set any.
     remote_status: FxHashMap<PathId, PathStatus>,
+    /// Paths we closed whose abandoned event is still to come; they remain in `paths`.
+    closing: FxHashSet<PathId>,
     /// Whether this connection has ever had a direct path.
     ///
     /// Used for recording metrics.
@@ -1321,6 +1326,27 @@ impl ConnectionState {
         }
     }
 
+    /// Returns the one IP path to keep open: the selected one, else the one with the lowest RTT.
+    ///
+    /// Paths which are already closing do not count, or the last open path could be closed in
+    /// favour of one that is on its way out.
+    fn ip_path_to_keep(
+        &self,
+        conn: &noq::Connection,
+        selected: &transports::FourTuple,
+    ) -> Option<PathId> {
+        self.paths
+            .iter()
+            .filter(|(id, addr)| addr.is_ip() && !self.closing.contains(id))
+            .min_by_key(|(id, addr)| {
+                let rtt = conn
+                    .path_stats(**id)
+                    .map_or(Duration::MAX, |stats| stats.rtt);
+                (*addr != selected, rtt, **id)
+            })
+            .map(|(id, _)| *id)
+    }
+
     /// Removes a path from this connection.
     fn remove_path(
         &mut self,
@@ -1328,6 +1354,7 @@ impl ConnectionState {
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
         self.remote_status.remove(path_id);
+        self.closing.remove(path_id);
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)

@@ -2386,6 +2386,25 @@ mod tests {
         }
     }
 
+    /// Always prefers the relay.
+    #[cfg(feature = "unstable-custom-transports")]
+    #[derive(Debug)]
+    struct RelayFirst;
+
+    #[cfg(feature = "unstable-custom-transports")]
+    impl super::transports::PathSelector for RelayFirst {
+        fn select(
+            &self,
+            ctx: &super::transports::PathSelectionContext<'_>,
+        ) -> super::transports::PathSelection {
+            let mut selection = super::transports::PathSelection::none();
+            if let Some(best) = ctx.paths().min_by_key(|p| !p.network_path().is_relay()) {
+                selection.set(&best);
+            }
+            selection
+        }
+    }
+
     /// Connects `client` to `server` through the relay only and returns both ends.
     #[cfg(feature = "unstable-custom-transports")]
     async fn connect_via_relay(
@@ -2436,6 +2455,31 @@ mod tests {
         })
         .await
         .anyerr()?;
+        tokio::join!(client.close(), server.close());
+        Ok(())
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
+    async fn one_direct_path_stays_open_behind_a_selected_relay() -> Result {
+        let (relay_map, relay_url, _relay) = run_relay_server().await?;
+        // Loopback (reported by the relay) and the interface address open two direct paths.
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+        };
+        let server = builder().bind().await?;
+        let client = builder().path_selector(Arc::new(RelayFirst)).bind().await?;
+        let (client_conn, _server_conn) = connect_via_relay(&client, &server, relay_url).await?;
+        // Longer than the paths take to open and the surplus ones to be abandoned.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let paths = client_conn.paths();
+        assert_eq!(paths.iter().filter(|p| p.is_ip()).count(), 1, "{paths:?}");
+        assert!(paths.iter().any(|p| p.is_relay() && p.is_selected()));
+        drop(paths);
         tokio::join!(client.close(), server.close());
         Ok(())
     }
