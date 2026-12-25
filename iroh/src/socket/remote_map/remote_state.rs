@@ -51,6 +51,24 @@ mod remote_info;
 /// attempted more frequently than at this interval.
 const HOLEPUNCH_ATTEMPTS_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long the first round waits for the addresses of the remote.
+///
+/// Without them only the remote would send probes, to an endpoint whose NAT is still closed.
+/// Some NATs block or remap a flow after such unsolicited packets, which spoils the rounds
+/// that follow. A remote which can not tell its addresses is still reached after this time.
+const REMOTE_CANDIDATES_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The time from one failed holepunching round to the next, later rounds use
+/// [`UPGRADE_INTERVAL`].
+///
+/// A round sends probes for about 4 s. The long gap lets the state which failed rounds left in
+/// NATs and firewalls expire, commonly after 30 s, so that the next one starts afresh.
+const ROUND_INTERVALS: [Duration; 3] = [
+    HOLEPUNCH_ATTEMPTS_INTERVAL,
+    HOLEPUNCH_ATTEMPTS_INTERVAL,
+    Duration::from_secs(40),
+];
+
 /// The latency at or under which we don't try to upgrade to a better path.
 const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 
@@ -146,6 +164,10 @@ struct State {
     paths: RemotePathState,
     /// Information about the last holepunching attempt.
     last_holepunch: Option<HolepunchAttempt>,
+    /// How many rounds in a row were started with the same candidates.
+    repeated_rounds: usize,
+    /// Until when a connection waits for the addresses of the remote.
+    remote_candidates_deadline: Option<(ConnId, Instant)>,
 
     /// The path we currently consider the preferred path to the remote endpoint.
     ///
@@ -197,6 +219,8 @@ impl RemoteStateActor {
                 addr_events: Default::default(),
                 paths: RemotePathState::new(metrics),
                 last_holepunch: None,
+                repeated_rounds: 0,
+                remote_candidates_deadline: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
                 scheduled_open_path: None,
@@ -312,7 +336,9 @@ impl RemoteStateActor {
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
                     self.state.scheduled_holepunch = None;
-                    self.trigger_holepunching();
+                    if !self.all_connections_direct() {
+                        self.trigger_holepunching();
+                    }
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
@@ -518,18 +544,19 @@ impl RemoteStateActor {
     ///   last attempt **and** there was a recent attempt, a trigger_holepunching call
     ///   will be scheduled instead.
     fn trigger_holepunching(&mut self) {
+        // Set again below if there is a reason to.
+        self.state.scheduled_holepunch = None;
         if self.connections.is_empty() {
             trace!("not holepunching: no connections");
             return;
         }
 
-        let Some(conn) = self
+        let Some((conn_id, conn)) = self
             .connections
             .iter()
             .filter_map(|(id, state)| state.handle.upgrade().map(|conn| (*id, conn)))
             .filter(|(_, conn)| conn.side().is_client())
             .min_by_key(|(id, _)| *id)
-            .map(|(_, conn)| conn)
         else {
             trace!("not holepunching: no client connection");
             return;
@@ -541,6 +568,19 @@ impl RemoteStateActor {
                 return;
             }
         };
+        if remote_candidates.is_empty() {
+            let now = Instant::now();
+            let deadline = match self.state.remote_candidates_deadline {
+                Some((id, deadline)) if id == conn_id => deadline,
+                _ => now + REMOTE_CANDIDATES_TIMEOUT,
+            };
+            self.state.remote_candidates_deadline = Some((conn_id, deadline));
+            if now < deadline {
+                trace!("not holepunching: waiting for the addresses of the remote");
+                self.state.scheduled_holepunch = Some(deadline);
+                return;
+            }
+        }
         let local_candidates = self.state.local_candidates();
         let new_candidates = self
             .state
@@ -555,21 +595,39 @@ impl RemoteStateActor {
                     ?remote_candidates,
                     "candidates to holepunch?"
                 );
-                !remote_candidates.is_subset(&last_hp.remote_candidates)
+                last_hp.conn_id != conn_id
+                    || !remote_candidates.is_subset(&last_hp.remote_candidates)
                     || !local_candidates.is_subset(&last_hp.local_candidates)
             })
             .unwrap_or(true);
         if !new_candidates && let Some(ref last_hp) = self.state.last_holepunch {
-            let next_hp = last_hp.when + HOLEPUNCH_ATTEMPTS_INTERVAL;
             let now = Instant::now();
-            if next_hp > now {
+            if last_hp.when + HOLEPUNCH_ATTEMPTS_INTERVAL > now {
+                let next_hp = last_hp.when + round_interval(self.state.repeated_rounds);
                 trace!(scheduled_in = ?(next_hp - now), "not holepunching: no new addresses");
                 self.state.scheduled_holepunch = Some(next_hp);
                 return;
             }
         }
 
-        self.state.do_holepunching(conn);
+        self.state.repeated_rounds = if new_candidates {
+            0
+        } else {
+            self.state.repeated_rounds + 1
+        };
+        self.state.do_holepunching(conn_id, conn);
+        // An error may already have scheduled an earlier attempt.
+        if self.state.scheduled_holepunch.is_none() && !self.all_connections_direct() {
+            let interval = round_interval(self.state.repeated_rounds);
+            self.state.scheduled_holepunch = Some(Instant::now() + interval);
+        }
+    }
+
+    /// Whether every connection has a direct path, so that no further rounds are needed.
+    fn all_connections_direct(&self) -> bool {
+        self.connections
+            .values()
+            .all(|conn| conn.paths.values().any(|path| path.is_ip()))
     }
 
     #[instrument(skip(self))]
@@ -769,6 +827,10 @@ impl RemoteStateActor {
     ///
     /// Currently we need to have 1 IP path, with a good enough latency.
     fn check_connections(&mut self) {
+        if self.state.scheduled_holepunch.is_some() {
+            // Starting earlier would fill the gap which lets NATs forget failed rounds.
+            return;
+        }
         let mut is_goodenough = true;
         for conn_state in self.connections.values() {
             let mut is_conn_goodenough = false;
@@ -956,7 +1018,7 @@ impl State {
 
     /// Unconditionally perform holepunching.
     #[instrument(skip_all)]
-    fn do_holepunching(&mut self, conn: noq::Connection) {
+    fn do_holepunching(&mut self, conn_id: ConnId, conn: noq::Connection) {
         self.metrics.holepunch_attempts.inc();
         let local_candidates = self.local_candidates();
         match conn.initiate_nat_traversal_round() {
@@ -974,6 +1036,7 @@ impl State {
                 );
                 self.last_holepunch = Some(HolepunchAttempt {
                     when: Instant::now(),
+                    conn_id,
                     local_candidates,
                     remote_candidates,
                 });
@@ -1239,12 +1302,22 @@ pub(crate) enum RemoteStateMessage {
     ReselectPath,
 }
 
+/// The time to wait after a round which was the `repeated`th with the same candidates.
+fn round_interval(repeated: usize) -> Duration {
+    ROUND_INTERVALS
+        .get(repeated)
+        .copied()
+        .unwrap_or(UPGRADE_INTERVAL)
+}
+
 /// Information about a holepunch attempt.
 ///
 /// Addresses are always stored in canonical form.
 #[derive(Debug)]
 struct HolepunchAttempt {
     when: Instant,
+    /// The connection which exchanged the candidates.
+    conn_id: ConnId,
     /// The set of local addresses which could take part in holepunching.
     ///
     /// This does not mean every address here participated in the holepunching.  E.g. we
@@ -1628,6 +1701,14 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_rounds_leave_a_gap_for_nats_to_forget_them() {
+        let seconds: Vec<_> = (0..5)
+            .map(|round| round_interval(round).as_secs())
+            .collect();
+        assert_eq!(seconds, [5, 5, 40, 60, 60]);
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {

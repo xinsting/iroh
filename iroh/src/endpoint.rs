@@ -2473,6 +2473,49 @@ mod tests {
     #[cfg(feature = "unstable-custom-transports")]
     #[tokio::test]
     #[traced_test]
+    async fn failed_holepunching_is_repeated_and_stops_with_a_direct_path() -> Result {
+        let (relay_map, relay_url, _relay) = run_relay_server().await?;
+        let open = Arc::new(AtomicBool::new(false));
+        let builder = || {
+            let open = open.clone();
+            Endpoint::builder(presets::Minimal)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .remote_addr_filter(super::DirectAddrFilter::new(move |_: &SocketAddr| {
+                    open.load(Ordering::Relaxed)
+                }))
+        };
+        let server = builder().bind().await?;
+        let client = builder().bind().await?;
+        // All candidates are known beforehand, a later one would start a round of its own.
+        client.online().await;
+        let (client_conn, _server_conn) = connect_via_relay(&client, &server, relay_url).await?;
+        let rounds = || client.metrics().socket.holepunch_attempts.get();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let first = rounds();
+        assert!(first >= 1);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(rounds() > first, "no second round after 5 s");
+
+        open.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !client_conn.paths().iter().any(|p| p.is_ip()) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        let done = rounds();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(rounds(), done, "rounds went on with a direct path");
+        tokio::join!(client.close(), server.close());
+        Ok(())
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    #[tokio::test]
+    #[traced_test]
     async fn one_direct_path_stays_open_behind_a_selected_relay() -> Result {
         let (relay_map, relay_url, _relay) = run_relay_server().await?;
         // Loopback (reported by the relay) and the interface address open two direct paths.
