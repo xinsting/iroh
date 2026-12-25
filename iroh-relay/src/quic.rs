@@ -20,12 +20,22 @@ pub(crate) mod server {
         ApplicationClose, ConnectionError,
         crypto::rustls::{NoInitialCipherSuite, QuicServerConfig},
     };
-    use tokio::task::JoinSet;
+    use tokio::{
+        sync::{OwnedSemaphorePermit, Semaphore},
+        task::JoinSet,
+    };
     use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
     use tracing::{Instrument, debug, info, info_span};
 
     use super::*;
     use crate::server::Metrics;
+
+    /// Connections kept at once. A client keeps one open for as long as it is online.
+    const MAX_CONNECTIONS: usize = 8192;
+    /// Handshakes in progress at once.
+    const MAX_HANDSHAKES: usize = 1024;
+    /// With more handshakes than this, a client first has to prove its address with a retry.
+    pub(super) const RETRY_ABOVE: usize = 64;
 
     pub(crate) struct QuicServer {
         bind_addr: SocketAddr,
@@ -124,6 +134,7 @@ pub(crate) mod server {
 
             let task = tokio::task::spawn(
                 async move {
+                    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
                     let mut set = JoinSet::new();
                     debug!("waiting for connections...");
                     loop {
@@ -143,9 +154,24 @@ pub(crate) mod server {
                             }
                             res = endpoint.accept() => match res {
                                 Some(incoming) => {
+                                     // Anyone may ask, so neither spoofed nor real sources may
+                                     // use up the memory shared with the relay.
+                                     if set.len() >= MAX_CONNECTIONS {
+                                         incoming.ignore();
+                                         continue;
+                                     }
+                                     let busy = handshakes.available_permits() <= MAX_HANDSHAKES - RETRY_ABOVE;
+                                     if busy && incoming.may_retry() {
+                                         incoming.retry().ok();
+                                         continue;
+                                     }
+                                     let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+                                         incoming.ignore();
+                                         continue;
+                                     };
                                      let remote_addr = incoming.remote_address();
                                      set.spawn(
-                                         handle_connection(incoming, metrics.clone()).instrument(info_span!("qad-conn", %remote_addr))
+                                         handle_connection(incoming, permit, metrics.clone()).instrument(info_span!("qad-conn", %remote_addr))
                                      );                                }
                                 None => {
                                     debug!("endpoint closed");
@@ -207,11 +233,14 @@ pub(crate) mod server {
     /// Handle the connection from the client.
     async fn handle_connection(
         incoming: noq::Incoming,
+        handshake: OwnedSemaphorePermit,
         metrics: Arc<Metrics>,
     ) -> Result<(), ConnectionError> {
         metrics.qad_incoming.inc();
         debug!("incoming");
-        let connection = match incoming.await {
+        let accepted = incoming.await;
+        drop(handshake);
+        let connection = match accepted {
             Ok(conn) => conn,
             Err(e) => {
                 debug!("establishing failed: {e:#}");
@@ -442,6 +471,64 @@ mod tests {
         conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
         client_endpoint.wait_idle().await;
         quic_server.shutdown().await;
+        Ok(())
+    }
+
+    /// Handshakes nobody finishes, as from spoofed addresses, must not keep others out.
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(feature = "test-utils")]
+    async fn unfinished_handshakes_do_not_block_others() -> Result {
+        use super::server::{QuicServer, RETRY_ABOVE};
+
+        let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
+        let any = SocketAddr::new(host.into(), 0);
+        let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
+        let quic_server = QuicServer::spawn(any, server_config, Default::default())?;
+
+        // Collect first packets of many connections from a socket that never answers.
+        let sink = tokio::net::UdpSocket::bind(any).await.std_context("bind")?;
+        let sink_addr = sink.local_addr().std_context("local addr")?;
+        let mut last = None;
+        for _ in 0..RETRY_ABOVE + 1 {
+            let endpoint = noq::Endpoint::client(any).std_context("client")?;
+            let client =
+                QuicClient::new(endpoint.clone(), crate::tls::make_dangerous_client_config());
+            let dial = AbortOnDropHandle::new(tokio::spawn(async move {
+                client.create_conn(sink_addr, "127.0.0.1").await.ok();
+            }));
+            let source = tokio::net::UdpSocket::bind(any).await.std_context("bind")?;
+            let mut buf = [0u8; 2048];
+            let port = endpoint.local_addr().std_context("local addr")?.port();
+            // Skip late packets of the clients before this one.
+            loop {
+                let (len, from) = sink.recv_from(&mut buf).await.std_context("recv")?;
+                if from.port() == port {
+                    source
+                        .send_to(&buf[..len], quic_server.bind_addr())
+                        .await
+                        .std_context("send")?;
+                    break;
+                }
+            }
+            drop(dial);
+            last = Some(source);
+        }
+        // The last one was asked to prove its address: a long header of type Retry.
+        let mut buf = [0u8; 2048];
+        let last = last.expect("sent some");
+        time::timeout(Duration::from_secs(5), last.recv_from(&mut buf))
+            .await
+            .std_context("no answer")?
+            .std_context("recv")?;
+        assert_eq!(buf[0] & 0xf0, 0xf0);
+
+        let endpoint = noq::Endpoint::client(any).std_context("client")?;
+        let client = QuicClient::new(endpoint.clone(), crate::tls::make_dangerous_client_config());
+        let (addr, _) = client
+            .get_addr_and_latency(quic_server.bind_addr(), "127.0.0.1")
+            .await?;
+        assert_eq!(addr, endpoint.local_addr().std_context("local addr")?);
         Ok(())
     }
 
