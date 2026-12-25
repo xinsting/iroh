@@ -108,6 +108,19 @@ pub struct NetReportConfig {
     /// When we have detected that we are behind a captive portal, we try to contact
     /// the relay servers more frequently in case the captive portal status changes.
     pub captive_portal_check: bool,
+
+    /// Further servers to ask for our public address, besides the relays.
+    ///
+    /// They only answer QUIC address discovery: they never become the home relay, their
+    /// latency is not reported, and no HTTPS probes or relay tokens are sent to them. They
+    /// are asked while at least one relay offers address discovery as well, in the order
+    /// given and after the relays.
+    ///
+    /// A second server keeps the public address known when one does not answer, and shows
+    /// whether the NAT maps each destination differently
+    /// (`Report::mapping_varies_by_dest_ipv4`), in which case holepunching depends on the
+    /// NAT of the peer.
+    pub discovery_servers: Vec<RelayConfig>,
 }
 
 impl NetReportConfig {
@@ -116,6 +129,7 @@ impl NetReportConfig {
         Self {
             https_probes: false,
             captive_portal_check: false,
+            discovery_servers: Vec::new(),
         }
     }
 }
@@ -125,12 +139,19 @@ impl Default for NetReportConfig {
         Self {
             https_probes: true,
             captive_portal_check: true,
+            discovery_servers: Vec::new(),
         }
     }
 }
 
 const FULL_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const ENOUGH_ENDPOINTS: usize = 3;
+/// How long a report waits for a second server to confirm the IPv4 mapping.
+///
+/// Only with [`NetReportConfig::discovery_servers`]. Peers learn a new address this much later
+/// at worst, so it is short compared to the time a probe may take.
+#[cfg(not(wasm_browser))]
+const COMPARE_MAPPING_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Client to run net_reports.
 #[derive(Debug)]
@@ -140,6 +161,9 @@ pub(crate) struct Client {
     metrics: Arc<Metrics>,
     probes: BTreeSet<Probe>,
     relay_map: RelayMap,
+    /// See [`NetReportConfig::discovery_servers`].
+    #[cfg(not(wasm_browser))]
+    discovery_servers: Vec<Arc<RelayConfig>>,
     #[cfg(not(wasm_browser))]
     qad_conns: QadConns,
     #[cfg(not(wasm_browser))]
@@ -283,6 +307,13 @@ impl Client {
             probes,
             relay_map,
             #[cfg(not(wasm_browser))]
+            discovery_servers: opts
+                .user_config
+                .discovery_servers
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+            #[cfg(not(wasm_browser))]
             qad_conns: QadConns::default(),
             #[cfg(not(wasm_browser))]
             tls_config: opts.tls_config,
@@ -363,7 +394,7 @@ impl Client {
 
         #[cfg(not(wasm_browser))]
         for r in reports {
-            report.update(&r);
+            self.update_report(&mut report, &r);
         }
 
         if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
@@ -389,7 +420,7 @@ impl Client {
                         #[cfg(not(wasm_browser))]
                         {
                             trace!(?r, "new report from QAD V4");
-                            report.update(&ProbeReport::QadIpv4(r));
+                            self.update_report(&mut report, &ProbeReport::QadIpv4(r));
                         }
                     }
 
@@ -397,7 +428,7 @@ impl Client {
                         #[cfg(not(wasm_browser))]
                         {
                             trace!(?r, "new report from QAD V6");
-                            report.update(&ProbeReport::QadIpv6(r));
+                            self.update_report(&mut report, &ProbeReport::QadIpv6(r));
                         }
                     }
 
@@ -437,6 +468,20 @@ impl Client {
         );
 
         report
+    }
+
+    /// Adds a probe result to the report.
+    ///
+    /// The latency of a pure discovery server is left out: it would count as a relay result,
+    /// and could make the server the home relay.
+    #[cfg(not(wasm_browser))]
+    fn update_report(&self, report: &mut Report, probe: &ProbeReport) {
+        report.update(probe);
+        for server in &self.discovery_servers {
+            if !self.relay_map.contains(&server.url) {
+                report.relay_latency.remove(&server.url);
+            }
+        }
     }
 
     #[cfg(not(wasm_browser))]
@@ -501,8 +546,15 @@ impl Client {
         let mut v6_buf = JoinSet::new();
         let cancel_v6 = shutdown_token.child_token();
 
-        let relays = self.relay_map.relays::<Vec<_>>();
-        for relay in relays.into_iter().take(MAX_RELAYS) {
+        let mut servers = self.relay_map.relays::<Vec<_>>();
+        if servers.iter().any(|relay| relay.quic.is_some()) {
+            let known: Vec<_> = servers.iter().map(|relay| relay.url.clone()).collect();
+            let more = self.discovery_servers.iter();
+            servers.extend(more.filter(|s| !known.contains(&s.url)).cloned());
+        }
+        // The order in which mappings are reported, see below.
+        let order: Vec<_> = servers.iter().map(|relay| relay.url.clone()).collect();
+        for relay in servers.into_iter().take(MAX_RELAYS) {
             if if_state.have_v4 && needs_v4_probe {
                 trace!(?relay.url, "v4 QAD probe starting");
                 let relay = relay.clone();
@@ -539,24 +591,37 @@ impl Client {
             }
         }
 
-        // We set _pending to true if at least one report was started for each category.
-        // If we did not start any report for either category, _pending is set to false right away
-        // (it "completed" in the sense that nothing will ever run). If we did start at least one report,
-        // _pending is set to true, and will be set to false further down once the first task
-        // completed.
-        let mut ipv4_pending = !v4_buf.is_empty();
-        let mut ipv6_pending = !v6_buf.is_empty();
+        // A category is pending until one of its probes succeeded or all of them failed. A
+        // server which fails quickly must not cancel the ones which are still to answer.
+        let mut v4_answers = 0;
+        let mut v6_answers = 0;
+        let compare_mapping = !self.discovery_servers.is_empty();
+        let mut compare_until = None;
 
         while !v4_buf.is_empty() || !v6_buf.is_empty() {
+            let ipv4_pending = v4_answers == 0 && !v4_buf.is_empty();
+            let ipv6_pending = v6_answers == 0 && !v6_buf.is_empty();
+
             // We early-abort the tasks once we have at least `enough_relays` reports,
             // and at least one ipv4 and one ipv6 report completed (if they were started, see comment above).
-
             if reports.len() >= enough_relays && !ipv4_pending && !ipv6_pending {
-                debug!("enough probes: {}", reports.len());
-                cancel_v4.cancel();
-                cancel_v6.cancel();
-                break;
+                // With several servers, two answers are needed to compare the mappings.
+                let comparing = compare_mapping && v4_answers == 1 && !v4_buf.is_empty();
+                let until =
+                    *compare_until.get_or_insert_with(|| Instant::now() + COMPARE_MAPPING_TIMEOUT);
+                if !comparing || Instant::now() >= until {
+                    debug!("enough probes: {}", reports.len());
+                    cancel_v4.cancel();
+                    cancel_v6.cancel();
+                    break;
+                }
             }
+            let compare_timeout = async {
+                match compare_until {
+                    Some(until) => time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            };
 
             tokio::select! {
                 biased;
@@ -569,7 +634,6 @@ impl Client {
                 val = v4_buf.join_next(), if !v4_buf.is_empty() => {
                     let span = info_span!("QADv4");
                     let _guard = span.enter();
-                    ipv4_pending = false;
                     match val {
                         Some(Ok(Some(Ok(res)))) => {
                             match res {
@@ -577,6 +641,7 @@ impl Client {
                                     debug!(?r, "probe report");
                                     let url = r.relay.clone();
                                     reports.push(ProbeReport::QadIpv4(r));
+                                    v4_answers += 1;
                                     if self.qad_conns.v4.is_none() {
                                         self.qad_conns.v4.replace((url, conn));
                                     } else {
@@ -608,7 +673,6 @@ impl Client {
                 val = v6_buf.join_next(), if !v6_buf.is_empty() => {
                     let span = info_span!("QADv6");
                     let _guard = span.enter();
-                    ipv6_pending = false;
                     match val {
                         Some(Ok(Some(Ok(res)))) => {
                             match res {
@@ -616,6 +680,7 @@ impl Client {
                                     debug!(?r, "probe report");
                                     let url = r.relay.clone();
                                     reports.push(ProbeReport::QadIpv6(r));
+                                    v6_answers += 1;
                                     if self.qad_conns.v6.is_none() {
                                         self.qad_conns.v6.replace((url, conn));
                                     } else {
@@ -644,11 +709,21 @@ impl Client {
                         }
                     }
                 }
+                _ = compare_timeout => {}
                 else => {
                     break;
                 }
             }
         }
+
+        // The first mapping becomes our address. Where every server sees a different one, the
+        // address must not depend on which of them happened to answer first.
+        reports.sort_by_key(|report| match report {
+            ProbeReport::QadIpv4(r) | ProbeReport::QadIpv6(r) => {
+                order.iter().position(|url| *url == r.relay)
+            }
+            ProbeReport::Https(_) => None,
+        });
 
         // make sure to cancel all outstanding reports
         v4_buf.abort_all();
@@ -1165,6 +1240,77 @@ mod tests {
         ep.wait_idle().await;
         server.shutdown().await?;
 
+        Ok(())
+    }
+
+    /// Runs one full report against a relay and discovery-only servers.
+    async fn report_with(relays: Vec<RelayConfig>, servers: Vec<RelayConfig>) -> Result<Report> {
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let mut config = NetReportConfig::minimal();
+        config.discovery_servers = servers;
+        let opts = Options::new(tls_config)
+            .quic_config(Some(QuicConfig {
+                ep: ep.clone(),
+                client_config: iroh_relay::tls::make_dangerous_client_config(),
+                ipv4: true,
+                ipv6: false,
+            }))
+            .net_report_config(config);
+        let mut client = Client::new(
+            DnsResolver::new(),
+            RelayMap::from_iter(relays),
+            opts,
+            Default::default(),
+        );
+        let cancel = CancellationToken::new();
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+        Ok(client
+            .get_report(if_state, true, cancel.child_token())
+            .await)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_discovery_server_confirms_the_mapping_but_is_no_relay() -> Result {
+        let (relay_server, relay) = test_utils::relay().await;
+        let (discovery_server, discovery) = test_utils::relay().await;
+        let report = report_with(vec![relay.clone()], vec![discovery]).await?;
+        assert!(report.global_v4.is_some());
+        assert_eq!(report.mapping_varies_by_dest_ipv4, Some(false));
+        assert_eq!(report.preferred_relay, Some(relay.url.clone()));
+        assert!(
+            report
+                .relay_latency
+                .iter()
+                .all(|(_, url, _)| *url == relay.url)
+        );
+        relay_server.shutdown().await?;
+        discovery_server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_discovery_server_replaces_a_relay_which_fails() -> Result {
+        let (discovery_server, discovery) = test_utils::relay().await;
+        // Fails at once: there is no IPv4 address to resolve.
+        let relay = RelayConfig::new(
+            "https://[::1]".parse().expect("valid url"),
+            Some(iroh_relay::RelayQuicConfig::new(9)),
+        );
+        let report = report_with(vec![relay], vec![discovery.clone()]).await?;
+        assert!(report.global_v4.is_some(), "{report:?}");
+        assert_eq!(report.preferred_relay, None);
+
+        // Without address discovery at the relays the other servers are not asked either.
+        let relay = RelayConfig::new("https://[::1]".parse().expect("valid url"), None);
+        let report = report_with(vec![relay], vec![discovery]).await?;
+        assert_eq!(report.global_v4, None);
+        discovery_server.shutdown().await?;
         Ok(())
     }
 

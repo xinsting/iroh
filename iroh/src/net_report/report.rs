@@ -157,6 +157,14 @@ impl RelayLatencies {
         }
     }
 
+    /// Forgets the latencies of a server.
+    #[cfg(not(wasm_browser))]
+    pub(super) fn remove(&mut self, url: &RelayUrl) {
+        self.https.remove(url);
+        self.ipv4.remove(url);
+        self.ipv6.remove(url);
+    }
+
     /// Merges another [`RelayLatencies`] into this one.
     ///
     /// For each relay the latency is updated using [`RelayLatencies::update_relay`].
